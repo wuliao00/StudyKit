@@ -13,11 +13,15 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!--
+        严格本地隐私：系统自动备份 / 云备份 / 系统设备迁移全部关闭。
+        学习数据只通过应用内「设置 → 导出备份」的 zip 带走，再由同一入口恢复；
+        不再配置 fullBackupContent / dataExtractionRules —— 旧规则只排除 database、
+        保留错题图片，会让用户误以为"云上有半份备份"，恢复时又发现数据库不在。
+    -->
     <application
         android:name=".StudyKitApp"
-        android:allowBackup="true"
-        android:fullBackupContent="@xml/backup_rules"
-        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"

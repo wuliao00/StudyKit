@@ -1,5 +1,6 @@
 package com.studykit.util.backup
 
+import com.studykit.data.AppDatabase
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.CRC32
@@ -148,6 +149,74 @@ class BackupArchiveTest {
 
     // endregion
 
+    // region 备份格式 / 数据库 schema 版本
+
+    @Test
+    fun `老 manifest 没有版本字段时按 legacy 解码且仍能预览与恢复`() {
+        // v3.22.0 及更早打出的包没有 formatVersion / dbSchemaVersion：预览必须照样出卡，
+        // 按 legacy 解释而不是按"最新格式"解释，恢复时再以库文件自己的 user_version 为准。
+        val decoded = BackupCodec.manifestFrom(baseManifest)
+        assertNotNull(decoded)
+        assertEquals(BackupCodec.FORMAT_VERSION_LEGACY, decoded!!.formatVersion)
+        assertEquals(0, decoded.dbSchemaVersion)
+        assertNull(BackupCodec.restoreRejection(decoded))
+    }
+
+    @Test
+    fun `当前 manifest 往返带上格式与数据库版本`() {
+        val original = BackupManifest(
+            appVersion = "3.22.0",
+            createdAt = 1_760_000_000_000L,
+            dbBytes = 12_345_678L,
+            dbChecksum = 3_421_780_262L,
+            imageCount = 48,
+            formatVersion = BackupCodec.FORMAT_VERSION,
+            dbSchemaVersion = AppDatabase.SCHEMA_VERSION,
+        )
+        val decoded = BackupCodec.manifestFrom(BackupCodec.manifestJson(original))
+        assertEquals(original, decoded)
+        assertNull(BackupCodec.restoreRejection(decoded!!))
+    }
+
+    @Test
+    fun `更高备份格式被拒绝且原因可读`() {
+        val decoded = BackupCodec.manifestFrom(manifestWith("formatVersion", "3"))
+        assertNotNull("预览阶段仍要能读出包（否则连拒绝原因都显示不出来）", decoded)
+        val reason = BackupCodec.restoreRejection(decoded!!)
+        assertNotNull("比当前支持的格式新就必须拒绝恢复", reason)
+        assertTrue("原因要告诉用户升级应用：$reason", reason!!.contains("升级"))
+        assertTrue("原因要带上具体版本：$reason", reason.contains("3"))
+    }
+
+    @Test
+    fun `更高数据库 schema 被拒绝且原因可读`() {
+        val decoded = BackupCodec.manifestFrom(
+            manifestWith("dbSchemaVersion", (AppDatabase.SCHEMA_VERSION + 1).toString()),
+        )
+        assertNotNull(decoded)
+        val reason = BackupCodec.restoreRejection(decoded!!)
+        assertNotNull("Room 没有向下迁移，更高 schema 的库打不开", reason)
+        assertTrue("原因要告诉用户升级应用：$reason", reason!!.contains("升级"))
+    }
+
+    @Test
+    fun `更低数据库 schema 允许恢复_由既有迁移链接住`() {
+        // 老备份（例如 v15）恢复后由 Room 在首次开库时升级，不能当成"版本不一致"拒绝
+        val decoded = BackupCodec.manifestFrom(
+            manifestWith("dbSchemaVersion", (AppDatabase.SCHEMA_VERSION - 1).toString()),
+        )
+        assertNull(BackupCodec.restoreRejection(decoded!!))
+    }
+
+    @Test
+    fun `formatVersion 与 dbSchemaVersion 的非法值判为读不出`() {
+        assertNull(BackupCodec.manifestFrom(manifestWith("formatVersion", "0")))
+        assertNull(BackupCodec.manifestFrom(manifestWith("formatVersion", "-1")))
+        assertNull(BackupCodec.manifestFrom(manifestWith("dbSchemaVersion", "-1")))
+    }
+
+    // endregion
+
     // region 校验和
 
     @Test
@@ -237,6 +306,10 @@ class BackupArchiveTest {
     /** 把基线里某个字段换成给定字面量 */
     private fun manifestText(name: String, literal: String): String =
         baseManifest.replace(Regex("\"$name\":\\s*[^,}]+"), "\"$name\":$literal")
+
+    /** 给基线 manifest 追加一个（老包没有的）新字段 */
+    private fun manifestWith(name: String, literal: String): String =
+        baseManifest.dropLast(1) + ",\"$name\":$literal}"
 
     /** 内存里造 zip：条目名原样写入，用来验规范化与归类在真条目上成立 */
     private fun zipOf(vararg entries: Pair<String, ByteArray>): ByteArray {

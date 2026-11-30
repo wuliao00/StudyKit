@@ -6,12 +6,8 @@ import com.studykit.util.importer.DictBookParser
 import com.studykit.util.importer.DictMirror
 import com.studykit.util.importer.ImportPlan
 import com.studykit.util.importer.PortalDetect
-import java.io.BufferedInputStream
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -80,49 +76,40 @@ class DictRemote(private val context: Context) {
             )
         }
 
-    /** 单次尝试：打开连接 → 读全字节 → 取 zip 里那份 JSON → 解析 */
+    /**
+     * 单次尝试：打开连接 → 限长读 zip → 限长解出那份 JSON → 解析。
+     *
+     * 明文回落（目录原址那一跳）与 HTTPS 镜像共用同一个入口，因此"zip 可解析 + 至少一条有效词"
+     * 的最小内容校验对两跳都成立；下载失败时由 [downloadBook] 依次尝试下一跳。
+     */
     private fun fetchAndParse(url: String, onProgress: (Float) -> Unit): ImportPlan {
         val connection = open(url, timeoutMillis = 20_000)
         try {
-            val total = connection.contentLength.takeIf { it > 0 } ?: 0
-            val json = connection.inputStream.buffered().use { stream ->
-                val bytes = ByteArrayOutputStream().also { sink ->
-                    val buffer = ByteArray(8 * 1024)
-                    var read: Int
-                    var done = 0L
-                    while (stream.read(buffer).also { read = it } >= 0) {
-                        sink.write(buffer, 0, read)
-                        done += read
-                        if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 1f))
-                    }
-                }.toByteArray()
-                extractFirstJson(bytes)
+            val contentLength = connection.contentLengthLong.takeIf { it > 0 } ?: 0L
+            val zipBytes = connection.inputStream.buffered().use { stream ->
+                // 边读边计数：Content-Length 声明超限时 readZip 会在读流之前就拒绝
+                DictDownloadReader.readZip(stream, contentLength, onProgress = onProgress)
             }
-            return DictBookParser.parseNdjson(json)
+            return DictDownloadReader.parseWordList(zipBytes)
+        } catch (error: DictRemoteException) {
+            throw error
+        } catch (error: Exception) {
+            throw DictRemoteException(
+                "词表下载/解析失败：${error.message ?: error.javaClass.simpleName}",
+                error,
+            )
         } finally {
             connection.disconnect()
         }
     }
 
-    /**
-     * 取 zip 里第一个 .json 条目（实测每本词表恰好一个）。
-     * `nextEntry` 只能推进一次，所以用 `generateSequence` 而不是 `while (zip.nextEntry != null)`。
-     */
-    private fun extractFirstJson(zipBytes: ByteArray): String {
-        ByteArrayInputStream(zipBytes).use { bytes ->
-            ZipInputStream(BufferedInputStream(bytes)).use { zip ->
-                generateSequence { zip.nextEntry }
-                    .firstOrNull { it.name.endsWith(".json", ignoreCase = true) }
-                    ?.let { return zip.reader(Charsets.UTF_8).readText() }
-            }
-        }
-        throw DictRemoteException("压缩包里没有找到词表 JSON")
-    }
-
     private fun readText(url: String, timeoutMillis: Int): String =
         open(url, timeoutMillis).let { connection ->
             try {
-                connection.inputStream.buffered().use { it.reader(Charsets.UTF_8).readText() }
+                connection.inputStream.buffered().use { input ->
+                    // 在线目录也卡上限：不再对未知长度响应调用 readText()
+                    DictDownloadReader.readText(input, connection.contentLengthLong)
+                }
             } finally {
                 connection.disconnect()
             }

@@ -75,6 +75,18 @@ internal fun writableDatabaseOf(context: Context): SupportSQLiteDatabase =
  * [imageCount] 数的是 `mistake_images/` 下的**文件数**，含 `thumb/` 里的缩略图
  * （见 `MistakeImageStore`：一张原图配一张缩略图）。界面要显示"多少道题有图"就别拿它当分母 ——
  * 它是"包里应该解出多少个文件"的完整性断言，改成只数原图就没法校验缩略图有没有丢。
+ *
+ * ## 两个版本号，回答的是两个不同的问题
+ *
+ * - [formatVersion]：**备份包的格式**（zip 里放什么、manifest 自己怎么解释）。老版本打的包
+ *   没有这个字段，解码时按 [BackupCodec.FORMAT_VERSION_LEGACY] 解释；比当前支持的新就拒绝恢复，
+ *   理由见 [BackupCodec.restoreRejection]。
+ * - [dbSchemaVersion]：导出时 `studykit.db` 的 Room schema 版本（SQLite 的 `PRAGMA user_version`）。
+ *   恢复时可以据此在换库之前就拦下"来自更高版本应用"的包；0 表示老包没带这个字段，
+ *   此时以库文件自己的 `user_version` 为准（见 `BackupDatabaseValidator`）。
+ *
+ * 两个字段都放在参数表末尾且带默认值：老代码的 5 参构造（含测试）不用改，
+ * 老包缺字段也能解码成 legacy，预览不会因为一个新增字段就报「读不出这份包」。
  */
 data class BackupManifest(
     val appVersion: String,
@@ -82,6 +94,8 @@ data class BackupManifest(
     val dbBytes: Long,
     val dbChecksum: Long,
     val imageCount: Int,
+    val formatVersion: Int = BackupCodec.FORMAT_VERSION,
+    val dbSchemaVersion: Int = 0,
 )
 
 /**
@@ -114,11 +128,26 @@ internal object BackupCodec {
 
     const val DB_ENTRY = "studykit.db"
 
+    /**
+     * 老版本（v3.22.0 及更早）的 manifest 没有版本字段。按 1 解释，**不按当前版本解释**：
+     * 把一份不知道格式的包当成最新格式，等于替它担保了它没承诺过的东西。
+     */
+    const val FORMAT_VERSION_LEGACY = 1
+
+    /**
+     * 当前写出的备份格式版本。v2 起 manifest 自带 `formatVersion` / `dbSchemaVersion`。
+     * 老版本读新包会忽略这两个未知字段（manifestFrom 早有「多出来的字段忽略」的约定），
+     * 所以加字段不会把旧应用的退路堵死；反过来，新应用遇到更高的 formatVersion 会拒绝恢复。
+     */
+    const val FORMAT_VERSION = 2
+
     private const val FIELD_VERSION = "appVersion"
     private const val FIELD_CREATED_AT = "createdAt"
     private const val FIELD_DB_BYTES = "dbBytes"
     private const val FIELD_DB_CHECKSUM = "dbChecksum"
     private const val FIELD_IMAGE_COUNT = "imageCount"
+    private const val FIELD_FORMAT_VERSION = "formatVersion"
+    private const val FIELD_DB_SCHEMA_VERSION = "dbSchemaVersion"
 
     /** 少任何一个都没法判断包好不好，所以是"必需字段"而不是"可缺省字段" */
     private val REQUIRED_FIELDS = listOf(
@@ -144,6 +173,8 @@ internal object BackupCodec {
         put(FIELD_DB_BYTES, manifest.dbBytes)
         put(FIELD_DB_CHECKSUM, manifest.dbChecksum)
         put(FIELD_IMAGE_COUNT, manifest.imageCount)
+        put(FIELD_FORMAT_VERSION, manifest.formatVersion)
+        put(FIELD_DB_SCHEMA_VERSION, manifest.dbSchemaVersion)
     }.toString()
 
     /**
@@ -159,20 +190,64 @@ internal object BackupCodec {
         if (REQUIRED_FIELDS.any { !json.has(it) || json.isNull(it) }) {
             null
         } else {
+            // 两个新字段都是**可缺省**的：老包没有它们，预览必须照样能出卡。
+            // 缺 formatVersion → legacy 1（不知道格式就按最老的格式保守解释）；
+            // 缺 dbSchemaVersion → 0（"未知"，恢复时以库文件自己的 user_version 为准）。
+            // 显式写了 null / 负数 / 0 的 formatVersion 不算缺省，判为读不出。
+            val formatVersion = if (json.has(FIELD_FORMAT_VERSION) && !json.isNull(FIELD_FORMAT_VERSION)) {
+                json.getInt(FIELD_FORMAT_VERSION)
+            } else {
+                FORMAT_VERSION_LEGACY
+            }
+            val dbSchemaVersion = if (json.has(FIELD_DB_SCHEMA_VERSION) && !json.isNull(FIELD_DB_SCHEMA_VERSION)) {
+                json.getInt(FIELD_DB_SCHEMA_VERSION)
+            } else {
+                0
+            }
             val decoded = BackupManifest(
                 appVersion = json.getString(FIELD_VERSION).trim(),
                 createdAt = json.getLong(FIELD_CREATED_AT),
                 dbBytes = json.getLong(FIELD_DB_BYTES),
                 dbChecksum = json.getLong(FIELD_DB_CHECKSUM),
                 imageCount = json.getInt(FIELD_IMAGE_COUNT),
+                formatVersion = formatVersion,
+                dbSchemaVersion = dbSchemaVersion,
             )
             decoded.takeIf {
                 it.appVersion.isNotEmpty() && it.createdAt > 0 && it.dbBytes >= 0 &&
-                    it.dbChecksum >= 0 && it.imageCount >= 0
+                    it.dbChecksum >= 0 && it.imageCount >= 0 &&
+                    it.formatVersion >= FORMAT_VERSION_LEGACY && it.dbSchemaVersion >= 0
             }
         }
     } catch (error: Exception) {
         null // 不是 JSON、字段类型不对、数字溢出，一律当"读不出这份包"处理
+    }
+
+    /**
+     * 这份自述指向的包**能不能被当前应用恢复**；null = 可以，非 null 就是拒绝原因。
+     *
+     * 纯函数、不碰 Android，预览与恢复走同一套判断（与 [manifestFrom] 同一条纪律：
+     * 预览说能恢复、点下去才失败，是最伤人的那种不一致）。分两条防线：
+     *
+     * - 包格式比当前支持的新：可能 zip 里还有当前代码不认识的条目，或 manifest 字段语义已经变了。
+     *   放进来最坏的结果是"恢复成功但少了东西"，而恢复是不可逆动作，所以宁可拒绝并让用户升级。
+     * - 数据库 schema 比当前支持的新：Room 没有向下的迁移路径，换上去的库本应用根本打不开。
+     *   老包的 [BackupManifest.dbSchemaVersion] 是 0（未知），不在这里拦，
+     *   交给 `BackupDatabaseValidator` 读库文件真实的 `PRAGMA user_version`。
+     */
+    fun restoreRejection(manifest: BackupManifest): String? = when {
+        manifest.formatVersion < FORMAT_VERSION_LEGACY ->
+            "备份包格式版本 ${manifest.formatVersion} 不合法（最小为 $FORMAT_VERSION_LEGACY），已中止，未改动任何数据"
+
+        manifest.formatVersion > FORMAT_VERSION ->
+            "备份包格式版本 v${manifest.formatVersion} 高于本应用支持的 v$FORMAT_VERSION" +
+                "（这个包来自更新版本的 StudyKit），请先升级应用再恢复，未改动任何数据"
+
+        manifest.dbSchemaVersion > AppDatabase.SCHEMA_VERSION ->
+            "备份数据库 schema 版本 v${manifest.dbSchemaVersion} 高于本应用支持的 v${AppDatabase.SCHEMA_VERSION}" +
+                "（这个包来自更新版本的 StudyKit），请先升级应用再恢复，未改动任何数据"
+
+        else -> null
     }
 
     /**
@@ -253,8 +328,9 @@ internal object BackupCodec {
  *
  * ## 为什么非做不可
  *
- * `res/xml/backup_rules.xml` 把 `domain="database"` 整个排除在系统备份之外，也就是说用户的词库、
- * 错题与照片目前**没有任何退路**。本类就是那条退路，格式与 `MistakeImageStore` 的落盘布局对齐。
+ * 系统自动备份 / 云备份已整体关闭（AndroidManifest 的 `allowBackup="false"`），
+ * 用户的词库、错题与照片**没有任何系统退路**。本类就是那条唯一退路，格式与
+ * `MistakeImageStore` 的落盘布局对齐。
  *
  * ## 三条不能妥协的地方
  *
@@ -292,6 +368,12 @@ object BackupArchive {
     private const val FILES_STAGING_DIR = "files"
 
     /**
+     * 数据库伴生文件后缀。换库/回滚必须把它们和主库一起搬家：
+     * 它们记着**上一份**数据的页镜像，留在原地会把旧事务灌进刚换上的新库（反之亦然）。
+     */
+    private val DB_SIDECAR_SUFFIXES = listOf("-wal", "-shm", "-journal")
+
+    /**
      * 导出 zip 到 SAF [target]，返回写出的字节数（界面拿去显示"已导出 18.4 MB"）。
      *
      * 条目顺序是 `manifest.json` → `studykit.db` → `review_history.csv` → `mistake_images` 目录内各文件：
@@ -314,22 +396,29 @@ object BackupArchive {
     }
 
     /**
-     * 从 SAF [source] 指向的 zip 恢复。全程分三段：整包读进内存 → 解到 `cacheDir` 临时目录并校验 →
-     * 校验通过才换名落位。任何校验不过都在第三段之前抛出，**一个字节都不动**。
+     * 从 SAF [source] 指向的 zip 恢复。全程分四段：整包读进内存 → 解到 `cacheDir` 临时目录并校验 →
+     * 校验通过才动真数据 → 图片先落位、数据库带回滚地原子替换。
+     * 任何校验不过都在第三段之前抛出，**一个字节都不动**。
      *
      * 图片是增量覆盖：包里没提到的旧图片文件保留。恢复一个旧备份不该把用户刚拍、
      * 还没进任何备份的照片一起删掉；多出来的孤儿文件只是不被引用，只占空间。
+     * 图片先于数据库落位：图片失败时数据库仍是恢复前的，重跑同一份备份即可补齐。
      *
      * 全程不打开现有数据库（只用 `getDatabasePath` 拿路径）：用户来恢复，往往正是因为库已经坏了，
-     * 这里若先开一次库，救数据的入口自己就先抛了。
+     * 这里若先开一次库，救数据的入口自己就先抛了。备份包里的库则会被 `BackupDatabaseValidator`
+     * 用只读 PRAGMA 体检：schema 版本高于本应用、`integrity_check` 不是 ok、`foreign_key_check`
+     * 有悬空行，都在换库之前拒绝。
+     *
+     * 换库本身把旧主库与伴生文件 rename 到 `.restore-rollback*`，新库换入后**再验一次最终文件**；
+     * 任何一步失败都会把旧库放回原位。回滚也失败时错误信息会给出回滚副本路径，不会静默删掉。
+     * 因此不会再出现"库已经换成新的、但 Room 打不开"这种不可收拾的终态。
      *
      * **调用方限制（务必读）**：恢复成功后 Room 那批连接还开着旧库的页缓存，本模块不碰进程、
      * 不起 Activity，也不调 `exitProcess`。让调用方（设置页）自己重启进程 ——
      * 不重启就继续用当前进程，界面显示的还是恢复前的数据，用户会以为恢复没生效。
      *
-     * 已知未处理的边界：把**更高 schema 版本**的备份恢复到本版本，换上的库本版本打不开
-     * （Room 找不到向上的迁移路径，开库即抛）。manifest 里的 `appVersion` 只是给人看的，
-     * 这里不拿它当版本闸门 —— 字符串版本号不能可靠地推出 schema 版本，误判的代价是"拒绝救数据"。
+     * 版本闸门用的是具体的数字：manifest 的 `formatVersion` / `dbSchemaVersion` 与库文件的
+     * `PRAGMA user_version`。`appVersion` 字符串仍只给人看，不参与判断（它推不出 schema 版本）。
      *
      * @throws BackupException 任何一步失败，message 带最深一层根因
      */
@@ -395,6 +484,9 @@ object BackupArchive {
             dbBytes = dbBytes.size.toLong(),
             dbChecksum = BackupCodec.checksum(dbBytes),
             imageCount = images.size,
+            // 备份里这份库的 Room schema 版本：恢复端拿它作为"包来自更高版本应用"的早期路标。
+            // 数字与 @Database(version = …) 同源（AppDatabase.SCHEMA_VERSION），不再抄一份 16。
+            dbSchemaVersion = AppDatabase.SCHEMA_VERSION,
         )
         val counting = CountingSink(openTargetStream(context, target))
         try {
@@ -568,6 +660,9 @@ object BackupArchive {
                 "备份包里的 manifest.json 缺失、字段不全或不是合法 JSON：没有校验和就无法确认这份库完不完整，" +
                     "已中止，未改动任何数据",
             )
+        // 格式/版本闸门放在解包之前：更高的备份格式可能带当前代码不认识的条目，
+        // 更高的 DB schema 则根本打不开。两条都在 preview 阶段就能给出原因，不拿用户数据冒险。
+        BackupCodec.restoreRejection(manifest)?.let { throw BackupException(it) }
         val staging = File(context.cacheDir, "restore-" + UUID.randomUUID())
         return try {
             if (!staging.mkdirs() && !staging.isDirectory) {
@@ -575,6 +670,9 @@ object BackupArchive {
             }
             val unpacked = unpack(archive, manifest, staging)
             verifyIntegrity(manifest, unpacked)
+            // 字节数与 CRC 只证明"包没坏"，不证明"换上去能开"。PRAGMA 体检在 commit 之前，
+            // 失败时真数据库一个字节都没动（commit 里第一段才会写 filesDir / databases）。
+            BackupDatabaseValidator.validate(unpacked.dbTemp, manifest.dbSchemaVersion)
             commit(context, unpacked, manifest)
         } finally {
             // 临时目录里是用户数据的副本，无论成败都不留在 cacheDir
@@ -715,18 +813,27 @@ object BackupArchive {
         }
     }
 
-    /** 唯一会动真数据的步骤，放在全部校验之后 */
+    /**
+     * 唯一会动真数据的步骤，放在全部校验之后。
+     *
+     * 顺序刻意是**图片先、数据库后**，而不是旧实现的反过来：
+     * - 图片是增量覆盖（包里没提到的旧图保留），失败时数据库还没动，用户重跑同一份备份即可补齐；
+     * - 数据库是不可逆的整体替换。等图片都落位后再换库，换库失败时旧库仍然完整，
+     *   比"换完库才发现图片写不进去"好收场得多。
+     */
     private fun commit(context: Context, unpacked: Unpacked, manifest: BackupManifest): RestoreSummary {
-        val target = context.getDatabasePath(DB_FILE_NAME)
+        installImages(context, unpacked)
+        replaceDatabaseSafely(context, unpacked.dbTemp) { finalDb ->
+            // 换名/复制完成后**再看一眼最终文件**：这一步能抓住"写到一半"或换名后损坏。
+            // 不合格由 replaceDatabaseSafely 负责回滚，不会把打不开的库留给下一次冷启动。
+            BackupDatabaseValidator.validate(finalDb, manifest.dbSchemaVersion)
+        }
+        return RestoreSummary(dbBytes = manifest.dbBytes, imageCount = unpacked.imageCount)
+    }
+
+    /** 把暂存的错题图片增量落位；失败时数据库一个字节都没动 */
+    private fun installImages(context: Context, unpacked: Unpacked) {
         try {
-            target.parentFile?.mkdirs()
-            moveInto(unpacked.dbTemp, target)
-            // 老库的 -wal / -shm / -journal 必须删干净：它们记着**上一份**数据的页镜像，
-            // 留着的话 SQLite 开库时会把旧事务重新灌进刚换上的新库，现象是"恢复没生效"，
-            // 更坏的是页号对不上时直接抛 SQLITE_CORRUPT。
-            File("${target.absolutePath}-wal").delete()
-            File("${target.absolutePath}-shm").delete()
-            File("${target.absolutePath}-journal").delete()
             val stagedFiles = ArrayList<File>()
             collectFiles(unpacked.filesTemp, stagedFiles)
             val stagingRoot = unpacked.filesTemp.invariantSeparatorsPath
@@ -738,14 +845,133 @@ object BackupArchive {
                 moveInto(file, dest)
             }
         } catch (error: Exception) {
-            if (error is BackupException) throw error
+            val reason = if (error is BackupException) error.message else error.rootCauseText()
             throw BackupException(
-                "覆盖真实数据失败：${error.rootCauseText()}（多半是内部存储已满）。" +
-                    "注意数据库文件可能已经换上新的了，重启进程后先核对数据再决定要不要重试",
+                "恢复错题图片失败：$reason；数据库尚未改动，仍是恢复前的数据。" +
+                    "已落位的图片可能只更新了一部分，重新执行同一份备份会补齐",
                 error,
             )
         }
-        return RestoreSummary(dbBytes = manifest.dbBytes, imageCount = unpacked.imageCount)
+    }
+
+    /**
+     * 用 [stagedDb] 原子替换当前数据库，**任何一步失败都把旧库放回去**。
+     *
+     * 步骤：
+     * 1. 把旧主库 + `-wal` / `-shm` / `-journal` 改名为 `.restore-rollback*`（同目录 rename，
+     *    不复制几十 MB，也不存在"拷到一半"的回滚副本）；
+     * 2. [moveInto] 把新库换进来（rename 优先，跨挂载点时退化为同目录临时文件 + rename）；
+     * 3. 清掉旧库遗留的伴生文件（它们记着上一份数据的页镜像，留着会把旧事务灌进新库）；
+     * 4. 调 [verify] 验最终文件；失败则把第 1 步的副本换回去。
+     *
+     * 回滚本身也失败时**不删回滚副本**，并在异常里写出它的绝对路径 —— 那是用户数据最后的退路。
+     * [verify] 做成参数，是为了让"换库成功后校验失败 → 回滚"这条路径能在 Robolectric 里单测，
+     * 不必真的造一个坏 SQLite 文件。
+     */
+    internal fun replaceDatabaseSafely(context: Context, stagedDb: File, verify: (File) -> Unit) {
+        val target = context.getDatabasePath(DB_FILE_NAME)
+        val parent = target.parentFile
+            ?: throw BackupException("数据库目录不存在：${target.absolutePath}，已中止，未改动任何数据")
+        if (!parent.mkdirs() && !parent.isDirectory) {
+            throw BackupException("建不了数据库目录 ${parent.absolutePath}：存储已满或权限异常，已中止，未改动任何数据")
+        }
+        val rollback = File(parent, "${target.name}.restore-rollback")
+        val hadOldDb = target.isFile
+        var oldDbMoved = false
+        try {
+            // 上次进程被杀留下的回滚副本：只在成功或已回滚之后才该存在，这里先清掉
+            deleteRollbackFiles(rollback)
+            File(parent, "${target.name}.pending").delete()
+            if (hadOldDb) {
+                // 伴生文件先搬：它们比主库小，先搬可以先发现"目录只读/被占用"，
+                // 此时主库还在原位，撤销已搬的伴生文件即可回到"一个字节都没动"。
+                val movedSidecars = ArrayList<String>()
+                for (suffix in DB_SIDECAR_SUFFIXES) {
+                    val live = File("${target.absolutePath}$suffix")
+                    if (!live.isFile) continue
+                    if (!live.renameTo(File("${rollback.absolutePath}$suffix"))) {
+                        restoreMovedSidecars(rollback, target, movedSidecars)
+                        throw BackupException(
+                            "无法保存数据库伴生文件 $suffix：数据库目录只读或被占用，已中止，未改动任何数据",
+                        )
+                    }
+                    movedSidecars += suffix
+                }
+                if (!target.renameTo(rollback)) {
+                    restoreMovedSidecars(rollback, target, movedSidecars)
+                    throw BackupException(
+                        "无法把当前数据库移到回滚位置（${rollback.absolutePath}）：数据库目录只读或被占用，已中止，未改动任何数据",
+                    )
+                }
+                oldDbMoved = true
+            }
+            moveInto(stagedDb, target)
+            // 旧库的伴生文件已经全部搬走；这里再清一次是防御性的（新库不该有伴生文件）
+            for (suffix in DB_SIDECAR_SUFFIXES) File("${target.absolutePath}$suffix").delete()
+            verify(target)
+            // 成功：回滚副本使命结束（删失败只损失一点空间，不影响数据）
+            deleteRollbackFiles(rollback)
+        } catch (error: Exception) {
+            val rollbackFailure = if (oldDbMoved) {
+                runCatching { restoreRollback(target, rollback) }.exceptionOrNull()
+            } else {
+                if (!hadOldDb) {
+                    // 本机原本没有数据库：把换上的新库清掉，回到"没有库"的恢复前状态
+                    target.delete()
+                    for (suffix in DB_SIDECAR_SUFFIXES) File("${target.absolutePath}$suffix").delete()
+                    File(parent, "${target.name}.pending").delete()
+                }
+                // hadOldDb 且还没搬库：前面每个失败点都先恢复了已搬的伴生文件，主库仍在原位
+                null
+            }
+            val detail = when {
+                oldDbMoved && rollbackFailure == null -> "已回滚到恢复前的数据库"
+                oldDbMoved -> "回滚也失败：${rollbackFailure?.rootCauseText() ?: "未知原因"}；" +
+                    "恢复前的数据库副本保留在 ${rollback.absolutePath}，请勿继续写入"
+                hadOldDb -> "未改动真实数据库"
+                else -> "本机原本没有可回滚的数据库，已清掉换上的新库"
+            }
+            val reason = if (error is BackupException) error.message else error.rootCauseText()
+            throw BackupException("替换数据库失败：$reason；$detail", error)
+        }
+    }
+
+    /** 把已经搬进回滚位置的伴生文件搬回原位（主库还没搬时用） */
+    private fun restoreMovedSidecars(rollback: File, target: File, suffixes: List<String>) {
+        for (suffix in suffixes) {
+            File("${rollback.absolutePath}$suffix").renameTo(File("${target.absolutePath}$suffix"))
+        }
+    }
+
+    /**
+     * 把 [replaceDatabaseSafely] 第 1 步搬走的旧库及其伴生文件放回原位。
+     *
+     * 先删新库（可能只写了一半）与 moveInto 的落盘临时文件，再 rename 回滚副本；
+     * 任何一步失败都抛出去，由调用方决定"保留副本并报告路径"而不是继续删。
+     */
+    private fun restoreRollback(target: File, rollback: File) {
+        target.delete()
+        File(target.parentFile, "${target.name}.pending").delete()
+        for (suffix in DB_SIDECAR_SUFFIXES) File("${target.absolutePath}$suffix").delete()
+        if (!rollback.isFile) {
+            throw BackupException("回滚副本不见了：${rollback.absolutePath}（无法恢复恢复前的数据库）")
+        }
+        if (!rollback.renameTo(target)) {
+            throw BackupException("把回滚副本换回 ${target.absolutePath} 失败：目标被占用或目录只读")
+        }
+        for (suffix in DB_SIDECAR_SUFFIXES) {
+            val saved = File("${rollback.absolutePath}$suffix")
+            if (!saved.isFile) continue
+            if (!saved.renameTo(File("${target.absolutePath}$suffix"))) {
+                throw BackupException("数据库主文件已回滚，但伴生文件 $suffix 没能放回：${saved.absolutePath}")
+            }
+        }
+    }
+
+    /** 回滚副本与其伴生文件一起清掉；删不掉只返回 false，不当失败处理 */
+    private fun deleteRollbackFiles(rollback: File) {
+        rollback.delete()
+        for (suffix in DB_SIDECAR_SUFFIXES) File("${rollback.absolutePath}$suffix").delete()
     }
 
     /**

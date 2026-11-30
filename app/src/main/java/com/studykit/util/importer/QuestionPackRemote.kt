@@ -70,10 +70,19 @@ object QuestionPackRemote {
      * 只收 https：应用的 `network_security_config` 只给网易词库那一个域名开了明文口子，
      * 其它 `http://` 请求会被系统直接拦下（真机上报 "Cleartext HTTP traffic … not permitted"）。
      * 与其让用户看到那句系统错误，这里先给一句人话。
-     * `allowCleartext` 只给单测用（它跑在本机明文服务上），生产调用别传。
+     *
+     * **每一跳都重新校验**：重定向后的 URL 必须重新过 [requireHttps] 与主机白名单，
+     * 否则一个公网 https 地址可以 302 到明文 http、localhost 或 10.x 私网，把下载变成
+     * SSRF/内网探测。`allowCleartext` / `allowPrivateHost` 只给单测用（本机明文 ServerSocket），
+     * 生产调用（QuestionPackStore）不传，严格默认。
      */
-    fun fetchText(url: String, maxBytes: Int = MAX_BYTES, allowCleartext: Boolean = false): String {
-        val start = requireHttps(url, allowCleartext)
+    fun fetchText(
+        url: String,
+        maxBytes: Int = MAX_BYTES,
+        allowCleartext: Boolean = false,
+        allowPrivateHost: Boolean = false,
+    ): String {
+        val start = validateTarget(url, allowCleartext, allowPrivateHost)
         var current = start
         var redirects = 0
         while (true) {
@@ -86,8 +95,7 @@ object QuestionPackRemote {
                     if (redirects++ >= MAX_REDIRECTS) {
                         throw QuestionPackRemoteException("下载地址跳转次数过多，可能被拦截了")
                     }
-                    current = resolveLocation(location, current)
-                        ?: throw QuestionPackRemoteException("下载地址跳转到了无法识别的位置")
+                    current = resolveRedirectTarget(current, location, allowCleartext, allowPrivateHost)
                     continue
                 }
                 if (code !in 200..299) {
@@ -111,6 +119,114 @@ object QuestionPackRemote {
                 conn.disconnect()
             }
         }
+    }
+
+    /**
+     * 校验一次将要请求的地址：归一 + 明文拦截 + 主机白名单。
+     *
+     * 首跳和每一跳重定向都走这里，**没有"只验首跳"的旁路**。
+     */
+    internal fun validateTarget(raw: String, allowCleartext: Boolean, allowPrivateHost: Boolean): String {
+        val normalized = requireHttps(raw, allowCleartext)
+        requireAllowedHost(normalized, allowPrivateHost)
+        return normalized
+    }
+
+    /**
+     * 解析并校验一次重定向：相对 Location 按当前地址补全，随后必须重新过 [validateTarget]。
+     *
+     * HTTPS → HTTP 的降级单独先拦（即便测试开关允许明文），因为"公网 https 被 302 到 http"
+     * 是中间人最容易制造的一种降级；生产路径永远不允许。
+     */
+    internal fun resolveRedirectTarget(
+        previousUrl: String,
+        location: String,
+        allowCleartext: Boolean,
+        allowPrivateHost: Boolean,
+    ): String {
+        val resolved = resolveLocation(location, previousUrl)
+            ?: throw QuestionPackRemoteException("下载地址跳转到了无法识别的位置")
+        if (previousUrl.startsWith("https://", ignoreCase = true) &&
+            resolved.startsWith("http://", ignoreCase = true)
+        ) {
+            throw QuestionPackRemoteException(
+                "下载地址试图从 HTTPS 降级到 HTTP，已拒绝（题包下载不允许明文传输）",
+            )
+        }
+        return validateTarget(resolved, allowCleartext, allowPrivateHost)
+    }
+
+    /**
+     * 生产默认拒绝本机 / 私网 / 链路本地 / mDNS 目标。
+     *
+     * 只做**字面量与保留域名**判断，不做 DNS 解析：解析结果会变（DNS rebinding），
+     * 而且这里的目标是把"明显的内网地址"挡在门外，不是做完整的出口防火墙。
+     */
+    private fun requireAllowedHost(url: String, allowPrivateHost: Boolean) {
+        if (allowPrivateHost) return
+        val host = runCatching { URL(url).host }.getOrNull()
+            ?: throw QuestionPackRemoteException("下载地址的主机名无法识别")
+        privateHostReason(host)?.let { reason ->
+            throw QuestionPackRemoteException(
+                "下载地址指向$reason（$host）：题包只能从公网 https 地址下载",
+            )
+        }
+    }
+
+    /** 返回"为什么这是内网/本机目标"；null = 看起来是公网主机。纯函数，便于单测。 */
+    internal fun privateHostReason(host: String): String? {
+        var normalized = host.trim().trimEnd('.').lowercase()
+        if (normalized.startsWith("[") && normalized.endsWith("]")) {
+            normalized = normalized.substring(1, normalized.length - 1)
+        }
+        if (normalized.isEmpty()) return "空主机"
+        if (normalized == "localhost" || normalized.endsWith(".localhost")) return "本机地址"
+        if (normalized == "local" || normalized.endsWith(".local")) return "mDNS/本地域名"
+        if (normalized == "home.arpa" || normalized.endsWith(".home.arpa")) return "本地域名"
+        if (normalized.startsWith("::ffff:")) {
+            return privateHostReason(normalized.removePrefix("::ffff:"))?.let { "IPv4 映射的$it" }
+        }
+        if (normalized.contains(':')) {
+            return if (isPrivateIpv6(normalized)) "内网 IPv6 地址" else null
+        }
+        val ipv4 = parseIpv4(normalized)
+        if (ipv4 != null) return if (isPrivateIpv4(ipv4)) "内网 IPv4 地址" else null
+        // 纯数字 host（如 2130706433）是 IPv4 的整数写法，不是正常域名：按内网处理
+        if (normalized.all { it.isDigit() }) return "整数形式的 IPv4 地址"
+        return null
+    }
+
+    private fun parseIpv4(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val values = IntArray(4)
+        for ((index, part) in parts.withIndex()) {
+            if (part.isEmpty() || part.length > 3 || !part.all { it.isDigit() }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            values[index] = value
+        }
+        return values
+    }
+
+    private fun isPrivateIpv4(value: IntArray): Boolean = when {
+        value[0] == 0 || value[0] == 10 || value[0] == 127 -> true
+        value[0] == 100 && value[1] in 64..127 -> true // CGNAT 100.64/10
+        value[0] == 169 && value[1] == 254 -> true // 链路本地（含云元数据 169.254.169.254）
+        value[0] == 172 && value[1] in 16..31 -> true
+        value[0] == 192 && value[1] == 168 -> true
+        value[0] >= 224 -> true // 组播 / 保留段
+        else -> false
+    }
+
+    private fun isPrivateIpv6(host: String): Boolean {
+        val withoutZone = host.substringBefore('%')
+        if (withoutZone == "::" || withoutZone == "::1") return true
+        if (withoutZone == "0:0:0:0:0:0:0:0" || withoutZone == "0:0:0:0:0:0:0:1") return true
+        val firstHextet = withoutZone.substringBefore(':').toIntOrNull(16) ?: return false
+        if (firstHextet in 0xfe80..0xfebf) return true // fe80::/10 链路本地
+        if ((firstHextet and 0xfe00) == 0xfc00) return true // fc00::/7 唯一本地
+        return false
     }
 
     /**

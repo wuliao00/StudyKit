@@ -44,6 +44,15 @@ import com.studykit.data.entity.WordList
 import com.studykit.data.entity.WordReview
 import com.studykit.optimize.ParamSnapshot
 
+/**
+ * 当前 Room schema 版本，**唯一事实来源**。
+ *
+ * `@Database(version = …)` 与备份/恢复的「这份库比本应用新吗」用的是同一个常量：
+ * 以前恢复那份代码只能把 16 抄一遍，升到 v17 时漏改一处就会把「更高版本的库」放进来，
+ * 换上的库 Room 打不开，而用户是在恢复成功之后才看到它。改版本号只动这一行。
+ */
+const val APP_DATABASE_SCHEMA_VERSION = 16
+
 @Database(
     entities = [
         Word::class,
@@ -78,7 +87,7 @@ import com.studykit.optimize.ParamSnapshot
     // v9：v3.0-B——套卷会话持久化（mock_sessions）+ 错题遮挡两列（kind/extra）
     // v8：v2.9 计划 Task 4+5——新增 append-only 复习事件流 review_log（Task 4）与参数快照表 param_snapshots（Task 5），均纯加表，不动既有表
     // v7：v2.7 spec §3.2——7 实体加列 + mistake_redos/chapter_tests 新表（迁移与接线见 A7）
-    version = 16,
+    version = APP_DATABASE_SCHEMA_VERSION,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -102,6 +111,13 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         private const val DB_NAME = "studykit.db"
+
+        /**
+         * 对外暴露的 schema 版本（备份恢复校验用）。
+         *
+         * 与注解里的 `version` 同一个来源，避免「恢复端以为当前是 16」这种第二份事实。
+         */
+        const val SCHEMA_VERSION = APP_DATABASE_SCHEMA_VERSION
 
         /**
          * v1 → v2：习惯支持数量型（target_count/unit/default_text），

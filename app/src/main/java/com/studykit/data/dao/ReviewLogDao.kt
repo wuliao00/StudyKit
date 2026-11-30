@@ -12,7 +12,9 @@ import com.studykit.data.entity.ReviewLog
  * ——复习历史是端侧优化器的校准本钱，只能 append，不许原地改写。这条约束由 `ReviewLogDaoTest`
  * 反射钉死：任何往本接口塞改历史方法的做法都会让那条测试变红。
  *
- * 清理学习数据也不删这张表：优化器要靠完整轨迹才能重训，删表等于把人背过的东西一笔勾销。
+ * 日常写入仍然 append-only；只有用户显式确认的「清除学习数据」会整表删除它 —— 那条路径由
+ * `UserDataTables.clearAll` 统一执行，不在本 DAO 上开删除方法（否则「能删历史」这件事就
+ * 铺到业务层了）。清完之后优化器当然要重新积累轨迹，这是用户选择清空的应有代价。
  */
 @Dao
 interface ReviewLogDao {
