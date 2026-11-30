@@ -32,8 +32,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.KeyboardArrowLeft
-import androidx.compose.material.icons.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -378,7 +378,7 @@ fun SignInCalendarSheet(
             Spacer(Modifier.height(AppTheme.space.md))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 BouncyIconButton(
-                    icon = Icons.Outlined.KeyboardArrowLeft,
+                    icon = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
                     contentDescription = "上一个月",
                     onClick = { visibleMonth = visibleMonth.minusMonths(1) },
                     tint = colors.accentInk,
@@ -390,7 +390,7 @@ fun SignInCalendarSheet(
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
                 BouncyIconButton(
-                    icon = Icons.Outlined.KeyboardArrowRight,
+                    icon = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                     contentDescription = "下一个月",
                     onClick = { visibleMonth = visibleMonth.plusMonths(1) },
                     enabled = visibleMonth < currentMonth,

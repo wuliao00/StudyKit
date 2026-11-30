@@ -8,11 +8,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.Icons.Outlined
+import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.Favorite
-import androidx.compose.material.icons.outlined.List
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -107,7 +107,7 @@ import kotlinx.coroutines.flow.StateFlow
 /** 底部 Tab 定义 */
 private sealed class Tab(val route: String, val label: String, val icon: ImageVector) {
     data object Study : Tab("study", "学习", Outlined.Create)
-    data object Design : Tab("design", "计划", Outlined.List)
+    data object Design : Tab("design", "计划", Icons.AutoMirrored.Outlined.List)
     data object Habit : Tab("habit", "习惯", Outlined.DateRange)
     data object Book : Tab("book", "读书", Outlined.Favorite)
     data object Mistake : Tab("mistake", "错题", Outlined.CheckCircle)
@@ -234,6 +234,8 @@ fun AppNav(
     onSharedConsumed: () -> Unit,
 ) {
     val navController = rememberNavController()
+    // 减弱动效也约束页面转场与底栏选中缩放，不能只停掉按钮回弹。
+    val reduceMotion = AppTheme.settings.reduceMotion
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
     val showBottomBar = Tabs.any { it.route == currentRoute }
@@ -332,29 +334,29 @@ fun AppNav(
             // 返回 = 当前页向右滑出、上一页自左侧滑入（见 MotionSpec.navPopExit / navPopEnter）。
             // 判定入/退场两端都取自同一个 `Tabs` 列表，新增 Tab 时不必再改转场。
             enterTransition = {
-                if (tabRoutes.isTabRoute(targetState.destination.route)) {
-                    MotionSpec.fadeEnter()
+                if (reduceMotion || tabRoutes.isTabRoute(targetState.destination.route)) {
+                    MotionSpec.fadeEnter(if (reduceMotion) 1 else MotionSpec.FadeMs)
                 } else {
                     MotionSpec.navEnter()
                 }
             },
             exitTransition = {
-                if (tabRoutes.isTabRoute(initialState.destination.route)) {
-                    MotionSpec.fadeExit()
+                if (reduceMotion || tabRoutes.isTabRoute(initialState.destination.route)) {
+                    MotionSpec.fadeExit(if (reduceMotion) 1 else MotionSpec.FadeMs)
                 } else {
                     MotionSpec.navExit()
                 }
             },
             popEnterTransition = {
-                if (tabRoutes.isTabRoute(targetState.destination.route)) {
-                    MotionSpec.fadeEnter()
+                if (reduceMotion || tabRoutes.isTabRoute(targetState.destination.route)) {
+                    MotionSpec.fadeEnter(if (reduceMotion) 1 else MotionSpec.FadeMs)
                 } else {
                     MotionSpec.navPopEnter()
                 }
             },
             popExitTransition = {
-                if (tabRoutes.isTabRoute(initialState.destination.route)) {
-                    MotionSpec.fadeExit()
+                if (reduceMotion || tabRoutes.isTabRoute(initialState.destination.route)) {
+                    MotionSpec.fadeExit(if (reduceMotion) 1 else MotionSpec.FadeMs)
                 } else {
                     MotionSpec.navPopExit()
                 }
@@ -927,7 +929,7 @@ private fun AppBottomBar(
             val scale by rememberPressScale(interaction)
             // v3.17：选中 Tab 的图标轻微放大，和按下回弹叠乘；未选中保持原尺寸。
             val selectedScale by animateFloatAsState(
-                targetValue = if (selected) 1.08f else 1f,
+                targetValue = if (selected && !AppTheme.settings.reduceMotion) 1.08f else 1f,
                 animationSpec = MotionSpec.flip,
                 label = "tabSelectedScale",
             )

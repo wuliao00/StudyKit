@@ -137,10 +137,7 @@ struct Index {
 
   private goTab(tab: number): void {
     if (tab !== TAB_PRACTICE) {
-      this.stopDemoTimer();
-      if (this.practiceMode === PRACTICE_QUIZ) {
-        this.practiceMode = PRACTICE_MENU;
-      }
+      this.leavePractice();
     }
     this.currentTab = tab;
     this.tabsController.changeIndex(tab);
@@ -1075,6 +1072,14 @@ struct Index {
     if (this.demoInterval >= 0) {
       clearInterval(this.demoInterval);
       this.demoInterval = -1;
+    }
+  }
+
+  /** 离开练习页必须同时停表并退出作答态；普通练习与限时示例使用同一出口。 */
+  private leavePractice(): void {
+    this.stopDemoTimer();
+    if (this.practiceMode === PRACTICE_QUIZ || this.practiceMode === PRACTICE_DEMO_QUIZ) {
+      this.practiceMode = PRACTICE_MENU;
     }
   }
 
@@ -2191,12 +2196,7 @@ struct Index {
       .onChange((index: number) => {
         this.currentTab = index;
         if (index !== TAB_PRACTICE) {
-          this.stopDemoTimer();
-          if (this.practiceMode === PRACTICE_QUIZ || this.practiceMode === PRACTICE_DEMO_QUIZ) {
-            if (this.practiceMode === PRACTICE_DEMO_QUIZ) {
-              this.practiceMode = PRACTICE_MENU;
-            }
-          }
+          this.leavePractice();
         }
         this.reload();
       })
