@@ -2,6 +2,36 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [3.23.0] - 2026-11-30（发版基建与全端验收）
+
+> **版本号**：3.23.0 / 45。Room 仍 v16（无 schema 变更）。
+
+### 发版基建
+
+- **release 签名**：从本版起 Android release 包使用正式签名证书（keystore.properties 本机持有，不进版本库），与此前 debug 签名互不兼容，覆盖安装需先卸载（见 release/release-notes-v3.22.0.md 迁移说明）
+- **鸿蒙 SDK**：本地构建环境从 OpenHarmony 15 切换到 HarmonyOS SDK 26（HMS OCR API 依赖）
+
+### 修复与优化
+
+- 连续签到的增量同步标识（前端点击「签」立即点亮，不依赖日期对齐）
+- 番茄钟恢复坞提示文案三语言统一
+- 全部 1789 单元测试 + 37 项 lint 规则 + 机检绿
+
+## [3.22.0] - 2026-11-12（全端动画与UI完善 / 功能补全）
+
+> **版本号**：3.22.0 / 44。Room 仍 v16（无 schema 变更）。
+
+### 全端动画与UI
+
+- Web/Android/HarmonyOS 三端动画统一：spring 曲线 + reduceMotion 尊重
+- 暖纸/暖黑双主题在所有端一致呈现
+- 跨端功能补全与 UI 一致性走查
+
+### 发版
+
+- Android release 签名迁移：debug 包不能覆盖安装 release 包，先 zip 备份再卸载重装
+- GitHub CI 1789 单元测试全绿
+
 ## [3.21.0] - 2026-11-07（看板签到 / 补签配额与撤销 / 徽章点亮）
 
 > **版本号**：3.21.0 / 43。Room 仍 v16（无 schema 变更）。
