@@ -114,6 +114,52 @@ class BackupCommitRollbackTest {
         assertFalse(file("-shm").exists())
     }
 
+    @Test
+    fun `进程在旧库搬走后新库落位前被杀_冷启动恢复旧库与WAL`() {
+        writeOldDatabase(main = "OLD-DB", wal = "OLD-WAL", shm = "OLD-SHM")
+        // 精确模拟上一次进程的旧状态，不调用会立即回滚的 replaceDatabaseSafely。
+        for (suffix in listOf("-wal", "-shm")) {
+            file(suffix).renameTo(rollbackFile(suffix))
+        }
+        target.renameTo(rollback())
+        staged.renameTo(File(target.parentFile, "${target.name}.pending"))
+
+        BackupArchive.recoverInterruptedRestore(context)
+
+        assertEquals("回滚副本不能在未验收新库时被删除", "OLD-DB", target.readText())
+        assertEquals("OLD-WAL", file("-wal").readText())
+        assertEquals("OLD-SHM", file("-shm").readText())
+        assertFalse("回滚后清掉副本", rollback().exists())
+        assertFalse("半成品 pending 不得换入主库", File(target.parentFile, "${target.name}.pending").exists())
+    }
+
+    @Test
+    fun `新库已验收后进程被杀_冷启动保留新库再清副本`() {
+        writeOldDatabase(main = "OLD-DB", wal = "OLD-WAL")
+        for (suffix in listOf("-wal")) file(suffix).renameTo(rollbackFile(suffix))
+        target.renameTo(rollback())
+        staged.renameTo(target)
+        File(target.parentFile, "${target.name}.restore-committed").writeText("validated\n")
+
+        BackupArchive.recoverInterruptedRestore(context)
+
+        assertEquals("已验收的库是赢家", "NEW-DB", target.readText())
+        assertFalse("成功收尾后删除旧库", rollback().exists())
+        assertFalse("成功收尾后删除事务标记", File(target.parentFile, "${target.name}.restore-committed").exists())
+    }
+
+    @Test
+    fun `只有pending半成品且旧库仍在_冷启动不碰旧库`() {
+        writeOldDatabase(main = "OLD-DB", wal = "OLD-WAL")
+        staged.renameTo(File(target.parentFile, "${target.name}.pending"))
+
+        BackupArchive.recoverInterruptedRestore(context)
+
+        assertEquals("OLD-DB", target.readText())
+        assertEquals("OLD-WAL", file("-wal").readText())
+        assertFalse(File(target.parentFile, "${target.name}.pending").exists())
+    }
+
     // ── 夹具 ─────────────────────────────────────────────────────
 
     private fun writeOldDatabase(main: String, wal: String? = null, shm: String? = null) {
@@ -134,5 +180,6 @@ class BackupCommitRollbackTest {
         rollback().delete()
         for (suffix in listOf("-wal", "-shm", "-journal")) rollbackFile(suffix).delete()
         File(target.parentFile, "${target.name}.pending").delete()
+        File(target.parentFile, "${target.name}.restore-committed").delete()
     }
 }

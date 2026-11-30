@@ -1,6 +1,6 @@
 package com.studykit
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -14,12 +14,21 @@ import org.junit.Test
 class ReleaseVersionTest {
 
     @Test
-    fun 发布版本名是三段式3_21_0() {
-        assertEquals("3.21.0", BuildConfig.VERSION_NAME)
+    fun 发布版本名符合语义化三段式且不退回旧版本() {
+        val parts = BuildConfig.VERSION_NAME.split('.')
+        assertTrue("版本名必须是 major.minor.patch", parts.size == 3)
+        val numbers = parts.map { part ->
+            assertTrue("版本段必须是非负整数：$part", part.matches(Regex("0|[1-9][0-9]*")))
+            part.toInt()
+        }
+        val minimum = listOf(3, 22, 0)
+        val notOlder = numbers.zip(minimum).map { (actual, floor) -> actual.compareTo(floor) }
+            .firstOrNull { it != 0 }?.let { it > 0 } ?: true
+        assertTrue("当前版本不得低于已发布的 3.22.0", notOlder)
     }
 
     @Test
-    fun 版本号在16之上单调递增到43() {
-        assertEquals(43, BuildConfig.VERSION_CODE)
+    fun 版本号不低于已发布的44() {
+        assertTrue("覆盖升级必须递增 versionCode", BuildConfig.VERSION_CODE >= 44)
     }
 }

@@ -637,6 +637,9 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): AppDatabase =
             instance ?: synchronized(this) {
+                // 上次恢复若被系统杀进程，必须在任何 DAO / Room 连接建立前收尾。
+                // 失败时保留回滚文件并拒绝继续打开主库，绝不把不确定的状态当正常库使用。
+                com.studykit.util.backup.BackupArchive.recoverInterruptedRestore(context)
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,

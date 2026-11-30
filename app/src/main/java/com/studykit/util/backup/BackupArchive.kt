@@ -373,8 +373,45 @@ object BackupArchive {
      */
     private val DB_SIDECAR_SUFFIXES = listOf("-wal", "-shm", "-journal")
 
+    private const val COMMITTED_SUFFIX = ".restore-committed"
+
     /**
-     * 导出 zip 到 SAF [target]，返回写出的字节数（界面拿去显示"已导出 18.4 MB"）。
+     * 冷启动收尾一次被中断的恢复；必须在 Room 的任何连接建立前调用。
+     *
+     * 旧实现一进来就删 `.restore-rollback`：旧库已搬走但新库尚未落位时被杀进程，
+     * 用户既没有可用主库，也丢了唯一的回滚副本。现在用同目录 marker 记录事务阶段：
+     *
+     * 1. 新库校验通过 → 先写 committed marker，再删旧库副本；
+     * 2. 冷启动看见 committed marker → 新库已是赢家，只清理 marker 与回滚副本；
+     * 3. 看见回滚副本且没有 marker → 新库尚未验收，移走新库并将旧主库/WAL/SHM 放回。
+     *
+     * 只保留不完整 `.pending` 文件时，主库还完好，只删除半成品。任何恢复动作失败都抛异常，
+     * 由 Room 建库失败阻止继续读写；不会退回到一个只创建了新空库的假成功状态。
+     */
+    internal fun recoverInterruptedRestore(context: Context) {
+        val target = context.getDatabasePath(DB_FILE_NAME)
+        val parent = target.parentFile ?: return
+        val rollback = File(parent, "${target.name}.restore-rollback")
+        val committed = File(parent, "${target.name}$COMMITTED_SUFFIX")
+        val pending = File(parent, "${target.name}.pending")
+        if (committed.isFile) {
+            deleteRollbackFiles(rollback)
+            pending.delete()
+            check(committed.delete()) {
+                "已恢复的数据库保留在 ${target.absolutePath}，但清理恢复标记失败；请释放存储或检查文件权限"
+            }
+            return
+        }
+        if (!rollback.isFile) {
+            // marker 还没创建时如果只有 pending，说明主库还没被换走（复制不覆盖主库）。
+            pending.delete()
+            return
+        }
+        restoreRollback(target, rollback)
+        pending.delete()
+    }
+
+    /** 导出 zip 到 SAF [target]，返回写出的字节数（界面拿去显示"已导出 18.4 MB"）。
      *
      * 条目顺序是 `manifest.json` → `studykit.db` → `review_history.csv` → `mistake_images` 目录内各文件：
      * manifest 排第一，用户把这个包丢给别的工具时，第一个条目就说清了后面是什么；
@@ -876,12 +913,11 @@ object BackupArchive {
             throw BackupException("建不了数据库目录 ${parent.absolutePath}：存储已满或权限异常，已中止，未改动任何数据")
         }
         val rollback = File(parent, "${target.name}.restore-rollback")
-        val hadOldDb = target.isFile
+        val hadOldDb = target.isFile || rollback.isFile
         var oldDbMoved = false
         try {
-            // 上次进程被杀留下的回滚副本：只在成功或已回滚之后才该存在，这里先清掉
-            deleteRollbackFiles(rollback)
-            File(parent, "${target.name}.pending").delete()
+            // 正常调用方会在建 Room 时先 heal；设置页若从未打开 Room，这里也必须自己收尾。
+            recoverInterruptedRestore(context)
             if (hadOldDb) {
                 // 伴生文件先搬：它们比主库小，先搬可以先发现"目录只读/被占用"，
                 // 此时主库还在原位，撤销已搬的伴生文件即可回到"一个字节都没动"。
@@ -909,10 +945,20 @@ object BackupArchive {
             // 旧库的伴生文件已经全部搬走；这里再清一次是防御性的（新库不该有伴生文件）
             for (suffix in DB_SIDECAR_SUFFIXES) File("${target.absolutePath}$suffix").delete()
             verify(target)
-            // 成功：回滚副本使命结束（删失败只损失一点空间，不影响数据）
+            // 必须先持久化“新库已通过验收”，再删回滚副本。否则在这两步之间被杀，
+            // 冷启动无法区分“完整新库”和“尚未验收的新库”。
+            val committed = File(parent, "${target.name}$COMMITTED_SUFFIX")
+            committed.outputStream().use { output ->
+                output.write("validated\n".toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
             deleteRollbackFiles(rollback)
+            // 旧库副本已删除，恢复事务已经不可撤销。此时不能因为 marker 删除失败
+            // 又回滚成“新库已删、旧库也没了”；留下 marker 后下次冷启动会完成清理。
+            committed.delete()
         } catch (error: Exception) {
             val rollbackFailure = if (oldDbMoved) {
+                File(parent, "${target.name}$COMMITTED_SUFFIX").delete()
                 runCatching { restoreRollback(target, rollback) }.exceptionOrNull()
             } else {
                 if (!hadOldDb) {
