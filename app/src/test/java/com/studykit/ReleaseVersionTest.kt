@@ -21,14 +21,14 @@ class ReleaseVersionTest {
             assertTrue("版本段必须是非负整数：$part", part.matches(Regex("0|[1-9][0-9]*")))
             part.toInt()
         }
-        val minimum = listOf(3, 22, 0)
+        val minimum = listOf(3, 23, 0)
         val notOlder = numbers.zip(minimum).map { (actual, floor) -> actual.compareTo(floor) }
             .firstOrNull { it != 0 }?.let { it > 0 } ?: true
-        assertTrue("当前版本不得低于已发布的 3.22.0", notOlder)
+        assertTrue("当前版本不得低于已发布的 3.23.0", notOlder)
     }
 
     @Test
-    fun 版本号不低于已发布的44() {
-        assertTrue("覆盖升级必须递增 versionCode", BuildConfig.VERSION_CODE >= 44)
+    fun 版本号不低于已发布的45() {
+        assertTrue("覆盖升级必须递增 versionCode", BuildConfig.VERSION_CODE >= 45)
     }
 }
